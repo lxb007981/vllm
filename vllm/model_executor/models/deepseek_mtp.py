@@ -258,7 +258,17 @@ class DeepSeekMTP(nn.Module, DeepseekV2MixtureOfExperts):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        validate_mtp_layers: bool = True,
+    ) -> set[str]:
+        """Load weights, validating MTP layer presence by default.
+
+        Bucketed callers may defer validation, but must accumulate the returned
+        parameter names and call ``validate_mtp_weights`` after the full transfer.
+        """
         rocm_aiter_moe_shared_expert_enabled = (
             rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         )
@@ -462,7 +472,22 @@ class DeepSeekMTP(nn.Module, DeepseekV2MixtureOfExperts):
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
-        # Validate that weights were loaded for each expected MTP layer.
+        if validate_mtp_layers:
+            self.validate_mtp_weights(loaded_params)
+
+        return loaded_params
+
+    def validate_mtp_weights(
+        self,
+        loaded_params: Iterable[str],
+        *,
+        weight_source: str = "checkpoint",
+    ) -> None:
+        """Require loaded weights for each expected MTP layer.
+
+        Names must come from this load or transfer, not a previous update.
+        This checks layer presence, not completeness of every layer's tensors.
+        """
         loaded_layers: set[int] = set()
         for param_name in loaded_params:
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, param_name)
@@ -473,15 +498,18 @@ class DeepSeekMTP(nn.Module, DeepseekV2MixtureOfExperts):
             self.model.mtp_start_layer_idx + self.model.num_mtp_layers,
         ):
             if layer_idx not in loaded_layers:
+                hint = (
+                    "The checkpoint may have been quantized without including "
+                    "the MTP layers. Use a checkpoint that includes MTP layer "
+                    "weights, or disable speculative decoding."
+                    if weight_source == "checkpoint"
+                    else "Ensure the actor exports and transfers weights for "
+                    "every expected MTP layer."
+                )
                 raise ValueError(
                     f"MTP speculative decoding layer {layer_idx} weights "
-                    f"missing from checkpoint. The checkpoint may have "
-                    f"been quantized without including the MTP layers. "
-                    f"Use a checkpoint that includes MTP layer weights, "
-                    f"or disable speculative decoding."
+                    f"missing from {weight_source}. {hint}"
                 )
-
-        return loaded_params
 
     def _rewrite_spec_layer_name(self, spec_layer: int, name: str) -> str:
         """
